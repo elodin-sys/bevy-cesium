@@ -157,22 +157,55 @@ fn max_scale(m: DMat4) -> f64 {
         + m.z_axis.truncate().length_squared())
     .sqrt()
 }
-impl Node {
-    pub fn screen_error(&self, v: &View) -> Option<f64> {
-        let p = self.center - DVec3::from_array(v.position);
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedView {
+    pub(crate) position: DVec3,
+    forward: DVec3,
+    right: DVec3,
+    up: DVec3,
+    cos_hx: f64,
+    sin_hx: f64,
+    cos_hy: f64,
+    sin_hy: f64,
+    sse_scale: f64,
+}
+
+impl PreparedView {
+    pub(crate) fn new(v: &View) -> Self {
         let forward = DVec3::from_array(v.direction).normalize();
         let right = forward.cross(DVec3::from_array(v.up)).normalize();
         let up = right.cross(forward);
-        let z = p.dot(forward);
         let hx = v.horizontal_fov * 0.5;
         let hy = v.vertical_fov * 0.5;
+        Self {
+            position: DVec3::from_array(v.position),
+            forward,
+            right,
+            up,
+            cos_hx: hx.cos(),
+            sin_hx: hx.sin(),
+            cos_hy: hy.cos(),
+            sin_hy: hy.sin(),
+            sse_scale: v.height / (2.0 * hy.tan()),
+        }
+    }
+}
+
+impl Node {
+    pub(crate) fn screen_error_prepared(&self, v: &PreparedView) -> Option<f64> {
+        let p = self.center - v.position;
+        let z = p.dot(v.forward);
         if z < -self.radius
-            || p.dot(right).abs() * hx.cos() - z * hx.sin() > self.radius
-            || p.dot(up).abs() * hy.cos() - z * hy.sin() > self.radius
+            || p.dot(v.right).abs() * v.cos_hx - z * v.sin_hx > self.radius
+            || p.dot(v.up).abs() * v.cos_hy - z * v.sin_hy > self.radius
         {
             return None;
         }
         let distance = (p.length() - self.radius).max(0.01);
-        Some(self.error * v.height / (2. * hy.tan() * distance))
+        Some(self.error * v.sse_scale / distance)
+    }
+
+    pub fn screen_error(&self, v: &View) -> Option<f64> {
+        self.screen_error_prepared(&PreparedView::new(v))
     }
 }

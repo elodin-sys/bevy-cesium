@@ -2,12 +2,110 @@ use crate::ion::{Grant, Ion};
 use crate::{Completion, Error, Payload, Result, Tile, content, parse_root};
 use crate::{HttpError, HttpSource};
 use glam::DMat4;
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::{sync::mpsc::Sender, time::Duration};
 use url::Url;
 
+const TILE_WORKER_THREADS: usize = 8;
+
+type TileTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolQueue {
+    tasks: VecDeque<TileTask>,
+    stopping: bool,
+    spawned: usize,
+}
+
+struct TileWorkerPool {
+    queue: Arc<(Mutex<PoolQueue>, Condvar)>,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for TileWorkerPool {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new((
+                Mutex::new(PoolQueue {
+                    tasks: VecDeque::new(),
+                    stopping: false,
+                    spawned: 0,
+                }),
+                Condvar::new(),
+            )),
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl TileWorkerPool {
+    fn spawn_task(&self, task: TileTask) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopping {
+                return;
+            }
+            state.tasks.push_back(task);
+            let spawn = if state.spawned < TILE_WORKER_THREADS {
+                state.spawned += 1;
+                true
+            } else {
+                false
+            };
+            cvar.notify_one();
+            spawn
+        };
+        if should_spawn {
+            let queue = Arc::clone(&self.queue);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("cesium-tile-worker".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*queue;
+                    loop {
+                        let task = {
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while state.tasks.is_empty() && !state.stopping {
+                                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if let Some(task) = state.tasks.pop_front() {
+                                task
+                            } else if state.stopping {
+                                break;
+                            } else {
+                                continue;
+                            }
+                        };
+                        task();
+                    }
+                })
+                && let Ok(mut handles) = self.handles.lock()
+            {
+                handles.push(handle);
+            }
+        }
+    }
+}
+
+impl Drop for TileWorkerPool {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stopping = true;
+            state.tasks.clear();
+        }
+        cvar.notify_all();
+        if let Ok(mut handles) = self.handles.lock() {
+            for handle in handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct Loader(
+struct LoaderCore(
     ureq::Agent,
     Arc<Mutex<Option<Ion>>>,
     Arc<Mutex<Vec<String>>>,
@@ -16,7 +114,8 @@ pub(crate) struct Loader(
     Arc<Mutex<()>>, // Provider authorization only; local reads never acquire it.
     Arc<Mutex<crate::retry::Cooldowns>>,
 );
-impl Default for Loader {
+
+impl Default for LoaderCore {
     fn default() -> Self {
         Self(
             ureq::Agent::config_builder()
@@ -32,7 +131,14 @@ impl Default for Loader {
         )
     }
 }
-impl Loader {
+
+#[derive(Clone, Default)]
+pub(crate) struct Loader {
+    core: LoaderCore,
+    pool: Arc<TileWorkerPool>,
+}
+
+impl LoaderCore {
     fn request(
         &self,
         url: &Url,
@@ -61,7 +167,7 @@ impl Loader {
         result
     }
 
-    pub(crate) fn requires_provider(&self, url: &Url) -> bool {
+    fn requires_provider(&self, url: &Url) -> bool {
         self.4.lock().ok().is_some_and(|state| {
             state.as_ref().is_some_and(|package| {
                 matches!(
@@ -72,12 +178,6 @@ impl Loader {
         })
     }
 
-    pub(crate) fn prepared(package: crate::package::Package) -> Self {
-        Self {
-            4: Arc::new(Mutex::new(Some(package))),
-            ..Self::default()
-        }
-    }
     fn prepared_root(&self, url: Url) -> Result<Url> {
         let manifest_url = self
             .4
@@ -98,6 +198,7 @@ impl Loader {
             .ok_or(Error::Message("Package unavailable"))?
             .install(&bytes)
     }
+
     fn provider_url(&self, url: &Url, refresh: bool) -> Result<Url> {
         // Share one grant between provider misses without holding the package
         // lock over network I/O: cached resources must remain readable meanwhile.
@@ -151,32 +252,6 @@ impl Loader {
         Ok(authorized)
     }
 
-    pub(crate) fn with_imagery(mut self, imagery: Option<crate::terrain::Imagery>) -> Self {
-        self.3 = Arc::new(imagery);
-        self
-    }
-    pub(crate) fn ion(ion: Ion) -> Self {
-        Self(
-            Self::default().0,
-            Arc::new(Mutex::new(Some(ion))),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-        )
-    }
-    pub(crate) fn credits(&self) -> Vec<String> {
-        let mut credits = self
-            .2
-            .lock()
-            .map(|credits| credits.clone())
-            .unwrap_or_default();
-        if let Some(imagery) = self.3.as_ref() {
-            credits.push(imagery.credit.clone());
-        }
-        credits
-    }
     fn root_url(&self, url: Option<Url>) -> Result<Url> {
         if let Some(url) = url {
             return Ok(url);
@@ -200,6 +275,7 @@ impl Loader {
             .map_err(|_| Error::Message("Ion credits unavailable"))? = grant.credits.clone();
         Ok(grant.url.clone())
     }
+
     fn fetch(&self, url: &Url) -> Result<Vec<u8>> {
         let request = self
             .4
@@ -293,10 +369,70 @@ impl Loader {
         };
         self.request(url, Some(&new_token), false, HttpSource::Source)
     }
+}
+
+impl Loader {
+    #[cfg(test)]
+    fn request(
+        &self,
+        url: &Url,
+        token: Option<&str>,
+        strict: bool,
+        source: HttpSource,
+    ) -> Result<Vec<u8>> {
+        self.core.request(url, token, strict, source)
+    }
+
+    #[cfg(test)]
+    fn fetch(&self, url: &Url) -> Result<Vec<u8>> {
+        self.core.fetch(url)
+    }
+
+    pub(crate) fn requires_provider(&self, url: &Url) -> bool {
+        self.core.requires_provider(url)
+    }
+
+    pub(crate) fn prepared(package: crate::package::Package) -> Self {
+        Self {
+            core: LoaderCore {
+                4: Arc::new(Mutex::new(Some(package))),
+                ..LoaderCore::default()
+            },
+            pool: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_imagery(mut self, imagery: Option<crate::terrain::Imagery>) -> Self {
+        self.core.3 = Arc::new(imagery);
+        self
+    }
+
+    pub(crate) fn ion(ion: Ion) -> Self {
+        Self {
+            core: LoaderCore {
+                1: Arc::new(Mutex::new(Some(ion))),
+                ..LoaderCore::default()
+            },
+            pool: Arc::default(),
+        }
+    }
+
+    pub(crate) fn credits(&self) -> Vec<String> {
+        let mut credits = self
+            .core
+            .2
+            .lock()
+            .map(|credits| credits.clone())
+            .unwrap_or_default();
+        if let Some(imagery) = self.core.3.as_ref() {
+            credits.push(imagery.credit.clone());
+        }
+        credits
+    }
 
     pub(crate) fn load_root(&self, url: Option<Url>, sender: Sender<Completion>) {
-        let loader = self.clone();
-        std::thread::spawn(move || {
+        let loader = self.core.clone();
+        self.pool.spawn_task(Box::new(move || {
             let result = loader
                 .root_url(url)
                 .and_then(|url| loader.prepared_root(url))
@@ -315,8 +451,9 @@ impl Loader {
                     })
                 });
             let _ = sender.send(Completion::Root(result));
-        });
+        }));
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_tile(
         &self,
@@ -328,8 +465,8 @@ impl Loader {
         terrain: Option<crate::terrain::TileAddress>,
         sender: Sender<Completion>,
     ) {
-        let loader = self.clone();
-        std::thread::spawn(move || {
+        let loader = self.core.clone();
+        self.pool.spawn_task(Box::new(move || {
             let bytes = loader.fetch(&url);
             let size = bytes.as_ref().map_or(0, Vec::len);
             let result = bytes.and_then(|b| {
@@ -352,8 +489,8 @@ impl Loader {
                 if let Some(nodes) = content::external_tree(&b, transform, add, depth, &url)? {
                     return Ok(Payload::Hierarchy(nodes));
                 }
-                let credits = content::credits(&b)?;
-                let primitives = content::decode_with(&b, transform, &url, &|u| loader.fetch(u))?;
+                let (primitives, credits) =
+                    content::decode_with_credits(&b, transform, &url, &|u| loader.fetch(u))?;
                 Ok(Payload::Mesh(
                     Tile {
                         id: id as u64,
@@ -363,7 +500,7 @@ impl Loader {
                 ))
             });
             let _ = sender.send(Completion::Content(id, result, size));
-        });
+        }));
     }
 }
 pub(crate) fn fetch(agent: &ureq::Agent, url: &Url) -> Result<Vec<u8>> {
@@ -641,7 +778,7 @@ mod tests {
             )
             .unwrap();
         let mut loader = Loader::prepared(package);
-        loader.0 = ureq::Agent::config_builder()
+        loader.core.0 = ureq::Agent::config_builder()
             .proxy(Some(
                 ureq::Proxy::new(&format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
             ))
@@ -664,7 +801,7 @@ mod tests {
         });
         let provider = loader.clone();
         let provider_thread = std::thread::spawn(move || {
-            provider.provider_url(
+            provider.core.provider_url(
                 &Url::parse("https://tile.googleapis.com/v1/3dtiles/missing.json").unwrap(),
                 false,
             )
@@ -715,10 +852,11 @@ mod tests {
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
         });
-        let source = loader.prepared_root(root).unwrap();
+        let source = loader.core.prepared_root(root).unwrap();
         assert_eq!(loader.fetch(&source).unwrap(), b"cached root");
         assert!(
             loader
+                .core
                 .4
                 .lock()
                 .unwrap()
@@ -764,7 +902,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        assert!(fetch_authorized(&Loader::default().0, &url, Some("secret")).is_err());
+        assert!(fetch_authorized(&Loader::default().core.0, &url, Some("secret")).is_err());
         server.join().unwrap();
     }
 

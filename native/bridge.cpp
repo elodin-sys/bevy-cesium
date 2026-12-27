@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -175,6 +176,11 @@ Raster extractRaster(const CesiumImage::ImageAsset& image) {
   const auto count = size_t(image.width) * size_t(image.height);
   if (image.pixelData.size() < count * image.channels) return raster;
   raster.width = image.width; raster.height = image.height;
+  if (image.channels == 4) {
+    raster.pixels.resize(count * 4);
+    std::memcpy(raster.pixels.data(), image.pixelData.data(), count * 4);
+    return raster;
+  }
   raster.pixels.reserve(count * 4);
   for (size_t i = 0; i < count; ++i) {
     auto read = [&](int c) { return uint8_t(image.pixelData[i * image.channels + c]); };
@@ -182,7 +188,7 @@ Raster extractRaster(const CesiumImage::ImageAsset& image) {
     raster.pixels.push_back(read(0));
     raster.pixels.push_back(read(gray ? 0 : 1));
     raster.pixels.push_back(read(gray ? 0 : 2));
-    raster.pixels.push_back(image.channels == 2 ? read(1) : image.channels == 4 ? read(3) : 255);
+    raster.pixels.push_back(image.channels == 2 ? read(1) : 255);
   }
   return raster;
 }
@@ -220,30 +226,59 @@ Tile extract(const CesiumGltf::Model& model, const glm::dmat4& tileTransform,
     std::copy_n(glm::value_ptr(matrix), 16, p.transform.begin());
     p.base_color = {1.f, 1.f, 1.f, 1.f};
     p.metallic = 1.f; p.roughness = 1.f; p.alpha_cutoff = 0.5f;
-    for (int64_t i = 0; i < count; ++i) {
-      const auto position = std::visit(CesiumGltf::PositionFromAccessor{i}, positions);
-      if (!position) return;
-      const auto normal = std::visit(CesiumGltf::NormalFromAccessor{i}, normals);
-      const auto uv = std::visit(CesiumGltf::TexCoordFromAccessor{i}, uvs);
-      for (int axis = 0; axis < 3; ++axis) {
-        p.positions.push_back(float((*position)[axis]));
-        p.normals.push_back(normal ? float((*normal)[axis]) : float(axis == 1));
+    p.positions.reserve(size_t(count) * 3);
+    p.normals.reserve(size_t(count) * 3);
+    p.uvs.reserve(size_t(count) * 2);
+    bool positions_ok = true;
+    std::visit([&](const auto& view) {
+      for (int64_t i = 0; i < count; ++i) {
+        const auto position = CesiumGltf::PositionFromAccessor{i}(view);
+        if (!position) { positions_ok = false; return; }
+        p.positions.push_back(float((*position)[0]));
+        p.positions.push_back(float((*position)[1]));
+        p.positions.push_back(float((*position)[2]));
       }
-      const auto mapped = (uv ? *uv : glm::dvec2(0.0)) * scale + translation;
-      p.uvs.push_back(float(mapped.x));
-      // Native raster UVs have their origin at the bottom left; Bevy images
-      // use top-left texture coordinates.
-      p.uvs.push_back(float(raster ? 1.0 - mapped.y : mapped.y));
-    }
+    }, positions);
+    if (!positions_ok) return;
+    std::visit([&](const auto& view) {
+      for (int64_t i = 0; i < count; ++i) {
+        const auto normal = CesiumGltf::NormalFromAccessor{i}(view);
+        if (normal) {
+          p.normals.push_back(float((*normal)[0]));
+          p.normals.push_back(float((*normal)[1]));
+          p.normals.push_back(float((*normal)[2]));
+        } else {
+          p.normals.push_back(0.f);
+          p.normals.push_back(1.f);
+          p.normals.push_back(0.f);
+        }
+      }
+    }, normals);
+    std::visit([&](const auto& view) {
+      for (int64_t i = 0; i < count; ++i) {
+        const auto uv = CesiumGltf::TexCoordFromAccessor{i}(view);
+        const auto mapped = (uv ? *uv : glm::dvec2(0.0)) * scale + translation;
+        p.uvs.push_back(float(mapped.x));
+        // Native raster UVs have their origin at the bottom left; Bevy images
+        // use top-left texture coordinates.
+        p.uvs.push_back(float(raster ? 1.0 - mapped.y : mapped.y));
+      }
+    }, uvs);
     if (primitive.indices >= 0) {
       auto indices = CesiumGltf::getIndexAccessorView(gltf, primitive);
       auto n = std::visit(CesiumGltf::CountFromAccessor{}, indices);
-      for (int64_t i = 0; i < n; ++i) {
-        auto index = std::visit(CesiumGltf::IndexFromAccessor{i}, indices);
-        if (index < 0 || index >= count) return;
-        p.indices.push_back(uint32_t(index));
-      }
+      p.indices.reserve(size_t(n));
+      bool indices_ok = true;
+      std::visit([&](const auto& view) {
+        for (int64_t i = 0; i < n; ++i) {
+          auto index = CesiumGltf::IndexFromAccessor{i}(view);
+          if (index < 0 || index >= count) { indices_ok = false; return; }
+          p.indices.push_back(uint32_t(index));
+        }
+      }, indices);
+      if (!indices_ok) return;
     } else {
+      p.indices.reserve(size_t(count));
       for (int64_t i = 0; i < count; ++i) p.indices.push_back(uint32_t(i));
     }
     if (p.indices.size() % 3 != 0) return;

@@ -30,7 +30,7 @@ use url::Url;
 mod error;
 pub use error::{Error, HttpError, HttpSource};
 pub type Result<T> = std::result::Result<T, Error>;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub position: [f64; 3],
     pub direction: [f64; 3],
@@ -61,9 +61,9 @@ impl View {
 #[derive(Debug)]
 pub struct Primitive {
     pub transform: [f64; 16],
-    pub positions: Vec<f32>,
-    pub normals: Vec<f32>,
-    pub uvs: Vec<f32>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub base_color: [f32; 4],
     pub pixels: Vec<u8>,
@@ -87,7 +87,9 @@ impl Tile {
         self.primitives
             .iter()
             .map(|p| {
-                4 * (p.positions.len() + p.normals.len() + p.uvs.len() + p.indices.len())
+                12 * (p.positions.len() + p.normals.len())
+                    + 8 * p.uvs.len()
+                    + 4 * p.indices.len()
                     + p.pixels.len()
             })
             .sum()
@@ -122,14 +124,14 @@ enum Payload {
     Hierarchy(Vec<Node>),
 }
 /// Tile jobs in flight. Browser jobs mostly wait on the network; native jobs
-/// each own a decoding thread.
-const MAX_PENDING_TILE_JOBS: usize = if cfg!(target_arch = "wasm32") { 16 } else { 4 };
+/// run on a bounded worker thread pool.
+const MAX_PENDING_TILE_JOBS: usize = if cfg!(target_arch = "wasm32") { 16 } else { 8 };
 /// The remaining jobs stay free for prepared reads while the provider is slow.
 const MAX_PROVIDER_TILE_JOBS: usize = MAX_PENDING_TILE_JOBS * 3 / 4;
 
 /// The cache budget covers unused tiles, excluding the current visible and
 /// refining working set. Work in flight is capped at sixteen tile jobs in the
-/// browser and four on native; each response is limited to 32 MiB. This is not
+/// browser and eight on native; each response is limited to 32 MiB. This is not
 /// a hard cap on total CPU/GPU memory.
 pub struct Session {
     nodes: Vec<Node>,
@@ -148,6 +150,14 @@ pub struct Session {
     root_pending: bool,
     root_failed: bool,
     client: transport::Loader,
+    last_views: Vec<View>,
+    last_visible: Vec<u64>,
+    last_credits: Vec<String>,
+    last_selection_complete: bool,
+    last_resident_len: usize,
+    last_max_sse: f64,
+    last_cache_bytes: usize,
+    selection_dirty: bool,
     pub stats: Statistics,
     pub maximum_screen_error: f64,
     pub cache_bytes: usize,
@@ -205,6 +215,14 @@ impl Session {
             root_pending: true,
             root_failed: false,
             client,
+            last_views: Vec::new(),
+            last_visible: Vec::new(),
+            last_credits: Vec::new(),
+            last_selection_complete: false,
+            last_resident_len: 0,
+            last_max_sse: 16.,
+            last_cache_bytes: 256 * 1024 * 1024,
+            selection_dirty: true,
             stats: Statistics::default(),
             maximum_screen_error: 16.,
             cache_bytes: 256 * 1024 * 1024,
@@ -219,9 +237,11 @@ impl Session {
     /// Report render-prepared tiles before selection. Without feedback, decoded
     /// content is considered ready (for consumers without a separate renderer).
     pub fn set_render_ready(&mut self, ids: impl IntoIterator<Item = u64>) {
-        let ready = self.render_ready.get_or_insert_default();
-        ready.clear();
-        ready.extend(ids);
+        let next: HashSet<u64> = ids.into_iter().collect();
+        if self.render_ready.as_ref() != Some(&next) {
+            self.render_ready = Some(next);
+            self.selection_dirty = true;
+        }
     }
 
     pub fn update(&mut self, views: &[View], seconds: f32) -> Result<Frame> {
@@ -235,19 +255,20 @@ impl Session {
         }
         self.clock += 1;
         self.elapsed += f64::from(seconds);
+        let mut expired_retries = false;
         self.retry_after.retain(|id, deadline| {
             if self.elapsed >= *deadline {
                 self.failed.remove(id);
+                expired_retries = true;
                 false
             } else {
                 true
             }
         });
-        let mut frame = Frame {
-            credits: self.client.credits(),
-            ..Frame::default()
-        };
+        let mut had_completions = false;
+        let mut frame = Frame::default();
         while let Ok(done) = self.rx.try_recv() {
+            had_completions = true;
             match done {
                 Completion::Root(result) => {
                     self.root_pending = false;
@@ -311,12 +332,33 @@ impl Session {
         if let Some((count, id, error)) = self.failure_log.take(self.elapsed) {
             eprintln!("3D Tiles: {count} tile failure(s); example tile {id}: {error}");
         }
+        if !self.selection_dirty
+            && self.last_selection_complete
+            && !had_completions
+            && !expired_retries
+            && !self.root_pending
+            && self.pending.is_empty()
+            && self.failed.is_empty()
+            && !self.nodes.is_empty()
+            && self.resident.len() == self.last_resident_len
+            && views == self.last_views.as_slice()
+            && self.maximum_screen_error == self.last_max_sse
+            && self.cache_bytes == self.last_cache_bytes
+        {
+            frame.visible = self.last_visible.clone();
+            frame.credits = self.last_credits.clone();
+            frame.load_failed = self.root_failed;
+            frame.selection_complete = true;
+            return Ok(frame);
+        }
+        frame.credits = self.client.credits();
+        let prepared: Vec<tree::PreparedView> = views.iter().map(tree::PreparedView::new).collect();
         let mut wanted = Vec::new();
         let mut required = HashSet::new();
-        if !views.is_empty() && !self.nodes.is_empty() {
+        if !prepared.is_empty() && !self.nodes.is_empty() {
             self.select(
                 0,
-                views,
+                &prepared,
                 &mut wanted,
                 &mut frame.visible,
                 &mut required,
@@ -335,7 +377,7 @@ impl Session {
                 let mut cached_wanted = Vec::new();
                 self.select(
                     0,
-                    views,
+                    &prepared,
                     &mut cached_wanted,
                     &mut cached_visible,
                     &mut required,
@@ -357,7 +399,7 @@ impl Session {
         // Prepared reads take priority. Within each source, request coarse
         // coverage before detail, then nearby bounds first. Reserve a slot for
         // prepared reads even while provider requests hang on later camera moves.
-        self.prioritize_requests(&mut wanted, views);
+        self.prioritize_requests(&mut wanted, &prepared);
         let mut provider_pending = self
             .pending
             .iter()
@@ -438,9 +480,18 @@ impl Session {
         frame
             .credits
             .extend(credits.into_iter().map(|(c, _)| html_escape(c)));
+        self.last_views.clear();
+        self.last_views.extend_from_slice(views);
+        self.last_visible.clone_from(&frame.visible);
+        self.last_credits.clone_from(&frame.credits);
+        self.last_selection_complete = frame.selection_complete;
+        self.last_resident_len = self.resident.len();
+        self.last_max_sse = self.maximum_screen_error;
+        self.last_cache_bytes = self.cache_bytes;
+        self.selection_dirty = false;
         Ok(frame)
     }
-    fn prioritize_requests(&self, wanted: &mut [usize], views: &[View]) {
+    fn prioritize_requests(&self, wanted: &mut [usize], views: &[tree::PreparedView]) {
         // Score once per tile, using only cameras that can see its bounds.
         let mut ranked: Vec<_> = wanted
             .iter()
@@ -452,10 +503,8 @@ impl Session {
                     .is_some_and(|url| self.client.requires_provider(url));
                 let distance = views
                     .iter()
-                    .filter(|v| node.screen_error(v).is_some())
-                    .map(|v| {
-                        (DVec3::from_array(v.position).distance(node.center) - node.radius).max(0.0)
-                    })
+                    .filter(|v| node.screen_error_prepared(v).is_some())
+                    .map(|v| (v.position.distance(node.center) - node.radius).max(0.0))
                     .fold(f64::INFINITY, f64::min);
                 (id, (provider, node.depth, distance))
             })
@@ -470,7 +519,7 @@ impl Session {
     fn select(
         &self,
         id: usize,
-        views: &[View],
+        views: &[tree::PreparedView],
         wanted: &mut Vec<usize>,
         visible: &mut Vec<u64>,
         required: &mut HashSet<usize>,
@@ -486,7 +535,7 @@ impl Session {
         }
         let score = views
             .iter()
-            .filter_map(|v| n.screen_error(v))
+            .filter_map(|v| n.screen_error_prepared(v))
             .fold(None, |s: Option<f64>, e| Some(s.unwrap_or(0.).max(e)));
         let Some(error) = score else { return true };
         let has = n.url.is_some();
@@ -558,13 +607,15 @@ impl Session {
     fn select_resident(
         &self,
         id: usize,
-        views: &[View],
+        views: &[tree::PreparedView],
         visible: &mut Vec<u64>,
         required: &mut HashSet<usize>,
         prepared_only: bool,
     ) -> bool {
         let node = &self.nodes[id];
-        if !views.iter().any(|v| node.screen_error(v).is_some())
+        if !views
+            .iter()
+            .any(|v| node.screen_error_prepared(v).is_some())
             || (prepared_only
                 && node
                     .url

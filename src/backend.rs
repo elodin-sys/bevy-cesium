@@ -94,9 +94,9 @@ impl Backend for NativeBackend {
                         .into_iter()
                         .map(|p| Primitive {
                             transform: p.transform,
-                            positions: p.positions,
-                            normals: p.normals,
-                            uvs: p.uvs,
+                            positions: p.positions.as_chunks::<3>().0.to_vec(),
+                            normals: p.normals.as_chunks::<3>().0.to_vec(),
+                            uvs: p.uvs.as_chunks::<2>().0.to_vec(),
                             indices: p.indices,
                             base_color: p.base_color,
                             pixels: p.pixels,

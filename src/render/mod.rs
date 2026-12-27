@@ -113,6 +113,12 @@ pub enum CesiumSet {
     Publish,
 }
 
+/// Asset retention policy for streamed Cesium tile meshes. Interactive hosts
+/// keep `MAIN_WORLD | RENDER_WORLD` for picking/raycasts; headless renderers
+/// can switch to `RENDER_WORLD` to drop CPU mesh copies after GPU upload.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CesiumMeshAssetUsages(pub RenderAssetUsages);
+
 /// Replace or disable a tileset at runtime, for example when loading a schematic.
 /// Credentials stay in memory and are never reflected or logged.
 #[derive(Resource)]
@@ -126,6 +132,8 @@ struct NativeSession<B: Backend> {
     published: HashSet<u64>,
     removed: HashSet<u64>,
     waiting_for_initial_load: bool,
+    render_ready_dirty: bool,
+    published_dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +221,8 @@ impl<B: Backend> Plugin for TilesPlugin<B> {
             .init_resource::<CesiumCredits>()
             .init_resource::<CesiumStatus>()
             .init_resource::<CesiumGeoreference>()
+            .init_resource::<CesiumMeshAssetUsages>()
+            .init_resource::<CesiumPerfTracker>()
             .configure_sets(
                 Update,
                 (
@@ -293,6 +303,8 @@ fn replace_source<B: Backend>(
             // A prepared replay can show cached detail while optional provider
             // refinement is pending or unavailable.
             waiting_for_initial_load: wait && !matches!(source, CesiumSource::Prepared { .. }),
+            render_ready_dirty: true,
+            published_dirty: true,
         }),
         Err(error) => {
             let mut status = world.resource_mut::<CesiumStatus>();
@@ -377,12 +389,14 @@ fn stream<B: Backend>(
     views: Res<CesiumViews>,
     detail_views: Res<CesiumDetailViews>,
     selection_mode: Res<CesiumSelectionMode>,
+    mesh_usages: Res<CesiumMeshAssetUsages>,
     time: Res<Time>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut credits: ResMut<CesiumCredits>,
     mut status: ResMut<CesiumStatus>,
+    mut perf: ResMut<CesiumPerfTracker>,
 ) {
     // Keep the check inside the non-send system: run conditions can execute on workers.
     let Some(mut native) = native else {
@@ -399,8 +413,11 @@ fn stream<B: Backend>(
         views.0.iter().chain(&detail_views.0).copied().collect()
     };
     let update_started = Instant::now();
-    let render_ready: Vec<_> = native.tiles.keys().copied().collect();
-    native.session.set_render_ready(render_ready);
+    if native.render_ready_dirty {
+        let render_ready: Vec<_> = native.tiles.keys().copied().collect();
+        native.session.set_render_ready(render_ready);
+        native.render_ready_dirty = false;
+    }
     let frame = match native.session.update(&selection_views, time.delta_secs()) {
         Ok(frame) => frame,
         Err(error) => {
@@ -412,7 +429,9 @@ fn stream<B: Backend>(
     let backend_ms = update_started.elapsed().as_secs_f64() * 1000.0;
     let received_tiles = frame.loaded.len();
     let preparation_started = Instant::now();
-    credits.html = frame.credits;
+    if credits.html != frame.credits {
+        credits.html = frame.credits;
+    }
     status.load_failed = frame.load_failed;
     status.error = if frame.load_failed {
         frame
@@ -425,11 +444,11 @@ fn stream<B: Backend>(
     status.pending = frame.pending;
     status.retained_tiles = frame.retained_tiles;
     status.selection_complete = frame.selection_complete;
-    let selected = frame.visible.into_iter().collect();
+    let selected: HashSet<u64> = frame.visible.into_iter().collect();
     if selected != native.selected || !frame.loaded.is_empty() {
         status.stable_frames = 0;
+        native.selected = selected;
     }
-    native.selected = selected;
     for tile in frame.loaded {
         // Coalesce repeated updates, but keep the currently published version
         // alive until the replacement has completed GPU asset preparation.
@@ -441,17 +460,11 @@ fn stream<B: Backend>(
         let mut entities = Vec::new();
         for p in tile.primitives {
             let matrix = DMat4::from_cols_array(&p.transform);
-            let positions = p.positions.as_chunks::<3>().0.to_vec();
-            let normals = p.normals.as_chunks::<3>().0.to_vec();
-            let uvs = p.uvs.as_chunks::<2>().0.to_vec();
-            let mesh = Mesh::new(
-                PrimitiveTopology::TriangleList,
-                RenderAssetUsages::default(),
-            )
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-            .with_inserted_indices(Indices::U32(p.indices));
+            let mesh = Mesh::new(PrimitiveTopology::TriangleList, mesh_usages.0)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, p.positions)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, p.normals)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, p.uvs)
+                .with_inserted_indices(Indices::U32(p.indices));
             let texture = if p.width > 0 && p.height > 0 {
                 Some(images.add(Image::new(
                     Extent3d {
@@ -520,14 +533,104 @@ fn stream<B: Backend>(
         native.removed.remove(&tile.id);
     }
     native.removed.extend(frame.removed);
+    let preparation_ms = preparation_started.elapsed().as_secs_f64() * 1000.0;
     trace!(
         backend_ms,
-        preparation_ms = preparation_started.elapsed().as_secs_f64() * 1000.0,
-        received_tiles,
-        "Cesium CPU streaming timings"
+        preparation_ms, received_tiles, "Cesium CPU streaming timings"
     );
+    perf.record_update(backend_ms, preparation_ms, received_tiles);
 }
 
+#[derive(Resource)]
+struct CesiumPerfTracker {
+    updates: u64,
+    backend_ms_sum: f64,
+    backend_ms_max: f64,
+    prep_ms_sum: f64,
+    prep_ms_max: f64,
+    publish_ms_sum: f64,
+    publish_ms_max: f64,
+    received_tiles_total: usize,
+    last_log: Instant,
+    info_enabled: bool,
+}
+
+impl Default for CesiumPerfTracker {
+    fn default() -> Self {
+        Self {
+            updates: 0,
+            backend_ms_sum: 0.0,
+            backend_ms_max: 0.0,
+            prep_ms_sum: 0.0,
+            prep_ms_max: 0.0,
+            publish_ms_sum: 0.0,
+            publish_ms_max: 0.0,
+            received_tiles_total: 0,
+            last_log: Instant::now(),
+            #[cfg(not(target_family = "wasm"))]
+            info_enabled: std::env::var_os("BEVY_CESIUM_PERF_LOG").is_some(),
+            #[cfg(target_family = "wasm")]
+            info_enabled: false,
+        }
+    }
+}
+
+impl CesiumPerfTracker {
+    fn record_update(&mut self, backend_ms: f64, prep_ms: f64, received_tiles: usize) {
+        self.updates += 1;
+        self.backend_ms_sum += backend_ms;
+        self.backend_ms_max = self.backend_ms_max.max(backend_ms);
+        self.prep_ms_sum += prep_ms;
+        self.prep_ms_max = self.prep_ms_max.max(prep_ms);
+        self.received_tiles_total += received_tiles;
+    }
+
+    fn record_publish(&mut self, publish_ms: f64, visible_tiles: usize, resident_tiles: usize) {
+        self.publish_ms_sum += publish_ms;
+        self.publish_ms_max = self.publish_ms_max.max(publish_ms);
+        if self.updates > 0 && self.last_log.elapsed().as_secs() >= 5 {
+            let n = self.updates as f64;
+            if self.info_enabled {
+                info!(
+                    updates = self.updates,
+                    backend_ms =
+                        format_args!("{:.3}/{:.3}", self.backend_ms_sum / n, self.backend_ms_max),
+                    prep_ms = format_args!("{:.3}/{:.3}", self.prep_ms_sum / n, self.prep_ms_max),
+                    publish_ms =
+                        format_args!("{:.3}/{:.3}", self.publish_ms_sum / n, self.publish_ms_max),
+                    received_tiles = self.received_tiles_total,
+                    visible_tiles,
+                    resident_tiles,
+                    "Cesium periodic timing (mean/max ms)"
+                );
+            } else {
+                debug!(
+                    updates = self.updates,
+                    backend_ms =
+                        format_args!("{:.3}/{:.3}", self.backend_ms_sum / n, self.backend_ms_max),
+                    prep_ms = format_args!("{:.3}/{:.3}", self.prep_ms_sum / n, self.prep_ms_max),
+                    publish_ms =
+                        format_args!("{:.3}/{:.3}", self.publish_ms_sum / n, self.publish_ms_max),
+                    received_tiles = self.received_tiles_total,
+                    visible_tiles,
+                    resident_tiles,
+                    "Cesium periodic timing (mean/max ms)"
+                );
+            }
+            self.updates = 0;
+            self.backend_ms_sum = 0.0;
+            self.backend_ms_max = 0.0;
+            self.prep_ms_sum = 0.0;
+            self.prep_ms_max = 0.0;
+            self.publish_ms_sum = 0.0;
+            self.publish_ms_max = 0.0;
+            self.received_tiles_total = 0;
+            self.last_log = Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn publish<B: Backend>(
     mut commands: Commands,
     native: Option<NonSendMut<NativeSession<B>>>,
@@ -536,10 +639,12 @@ fn publish<B: Backend>(
     mut visibility: Query<&mut Visibility>,
     mut status: ResMut<CesiumStatus>,
     mut stall: Local<GpuStallTracker>,
+    mut perf: ResMut<CesiumPerfTracker>,
 ) {
     let Some(mut native) = native else {
         return;
     };
+    let publish_started = Instant::now();
     let ready = ready
         .as_ref()
         .map(|r| r.0.lock().expect("tile readiness lock poisoned"));
@@ -557,11 +662,16 @@ fn publish<B: Backend>(
         .collect();
     for id in completed {
         let entities = native.replacements.remove(&id).unwrap();
+        for entity in &entities {
+            commands.entity(*entity).remove::<TileAssets>();
+        }
         if let Some(previous) = native.tiles.insert(id, entities) {
             for entity in previous {
                 commands.entity(entity).despawn();
             }
         }
+        native.render_ready_dirty = true;
+        native.published_dirty = true;
     }
     // The selected coverage must be prepared before publication. An imagery
     // revision can keep using its old prepared version without blocking other
@@ -618,7 +728,11 @@ fn publish<B: Backend>(
                 && status.pending_render_tiles == 0
                 && !native.selected.is_empty()))
     {
-        native.published = native.selected.clone();
+        if native.published != native.selected {
+            let native = &mut *native;
+            native.published.clone_from(&native.selected);
+            native.published_dirty = true;
+        }
         native.waiting_for_initial_load = false;
     }
     let removed: Vec<_> = native
@@ -629,7 +743,11 @@ fn publish<B: Backend>(
         .collect();
     for id in removed {
         native.removed.remove(&id);
-        for entities in [native.tiles.remove(&id), native.replacements.remove(&id)]
+        let removed_resident = native.tiles.remove(&id);
+        if removed_resident.is_some() {
+            native.render_ready_dirty = true;
+        }
+        for entities in [removed_resident, native.replacements.remove(&id)]
             .into_iter()
             .flatten()
         {
@@ -638,21 +756,24 @@ fn publish<B: Backend>(
             }
         }
     }
-    for (id, entities) in &native.tiles {
-        let desired = if native.published.contains(id) {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        for entity in entities {
-            if let Ok(mut current) = visibility.get_mut(*entity) {
-                if *current != desired {
-                    *current = desired;
-                }
+    if native.published_dirty {
+        for (id, entities) in &native.tiles {
+            let desired = if native.published.contains(id) {
+                Visibility::Visible
             } else {
-                commands.entity(*entity).insert(desired);
+                Visibility::Hidden
+            };
+            for entity in entities {
+                if let Ok(mut current) = visibility.get_mut(*entity) {
+                    if *current != desired {
+                        *current = desired;
+                    }
+                } else {
+                    commands.entity(*entity).insert(desired);
+                }
             }
         }
+        native.published_dirty = false;
     }
     status.resident_tiles = native.tiles.len();
     status.visible_tiles = native.published.len();
@@ -665,6 +786,11 @@ fn publish<B: Backend>(
     } else {
         status.stable_frames = 0;
     }
+    perf.record_publish(
+        publish_started.elapsed().as_secs_f64() * 1000.0,
+        status.visible_tiles,
+        status.resident_tiles,
+    );
 }
 
 #[cfg(test)]
@@ -683,9 +809,9 @@ mod tests {
                 id: 42,
                 primitives: vec![Primitive {
                     transform: DMat4::IDENTITY.to_cols_array(),
-                    positions: vec![0., 0., 0., 1., 0., 0., 0., 1., 0.],
-                    normals: vec![0., 0., 1., 0., 0., 1., 0., 0., 1.],
-                    uvs: vec![0., 0., 1., 0., 0., 1.],
+                    positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                    normals: vec![[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]],
+                    uvs: vec![[0., 0.], [1., 0.], [0., 1.]],
                     indices: vec![0, 1, 2],
                     base_color: [1.; 4],
                     pixels: vec![10, 20, 30, 255],
