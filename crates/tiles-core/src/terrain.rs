@@ -353,7 +353,7 @@ pub(crate) fn decode(bytes: &[u8], address: TileAddress) -> Result<Primitive> {
     }
     let region = address.region();
     let mut positions = Vec::<Vec3>::with_capacity(count);
-    let mut uvs = Vec::with_capacity(count * 2);
+    let mut uvs = Vec::<[f32; 2]>::with_capacity(count);
     for i in 0..count {
         let u = values[i];
         let v = values[count + i];
@@ -366,7 +366,7 @@ pub(crate) fn decode(bytes: &[u8], address: TileAddress) -> Result<Primitive> {
             ) - center)
                 .as_vec3(),
         );
-        uvs.extend([u as f32, 1. - v as f32]);
+        uvs.push([u as f32, 1. - v as f32]);
     }
     let mut normals = vec![Vec3::ZERO; count];
     for triangle in indices.as_chunks::<3>().0 {
@@ -393,7 +393,7 @@ pub(crate) fn decode(bytes: &[u8], address: TileAddress) -> Result<Primitive> {
             let radial = (center + positions[i].as_dvec3()).normalize().as_vec3();
             positions.push(positions[i] - radial * skirt);
             normals.push(normals[i]);
-            uvs.extend([uvs[2 * i], uvs[2 * i + 1]]);
+            uvs.push(uvs[i]);
         }
         for (j, pair) in edge.windows(2).enumerate() {
             let s = start + j as u32;
@@ -402,8 +402,8 @@ pub(crate) fn decode(bytes: &[u8], address: TileAddress) -> Result<Primitive> {
     }
     Ok(Primitive {
         transform: DMat4::from_translation(center).to_cols_array(),
-        positions: positions.iter().flat_map(|v| v.to_array()).collect(),
-        normals: normals.iter().flat_map(|v| v.to_array()).collect(),
+        positions: positions.into_iter().map(|v| v.to_array()).collect(),
+        normals: normals.into_iter().map(|v| v.to_array()).collect(),
         uvs,
         indices,
         base_color: [1.; 4],
@@ -450,12 +450,8 @@ pub(crate) mod tests {
             let bytes = std::fs::read(root.join(file)).unwrap();
             let p = decode(&bytes, address).unwrap();
             assert!(!p.indices.is_empty());
-            assert!(p.positions.iter().all(|v| v.is_finite()));
-            assert!(
-                p.indices
-                    .iter()
-                    .all(|i| (*i as usize) < p.positions.len() / 3)
-            );
+            assert!(p.positions.iter().flatten().all(|v| v.is_finite()));
+            assert!(p.indices.iter().all(|i| (*i as usize) < p.positions.len()));
         }
     }
     pub(crate) fn fixture(address: TileAddress) -> Vec<u8> {
@@ -508,20 +504,20 @@ pub(crate) mod tests {
         let r = a.region();
         let expected = ecef(r[0], r[1], 100.);
         let actual = transform.transform_point3(DVec3::new(
-            p.positions[0] as f64,
-            p.positions[1] as f64,
-            p.positions[2] as f64,
+            p.positions[0][0] as f64,
+            p.positions[0][1] as f64,
+            p.positions[0][2] as f64,
         ));
         assert!((actual - expected).length() < 0.002);
-        assert_eq!(&p.uvs[..2], &[0., 1.]);
+        assert_eq!(p.uvs[0], [0., 1.]);
         assert_eq!(&p.indices[..6], &[0, 1, 2, 1, 3, 2]);
         let normal = DVec3::new(
-            p.normals[0] as f64,
-            p.normals[1] as f64,
-            p.normals[2] as f64,
+            p.normals[0][0] as f64,
+            p.normals[0][1] as f64,
+            p.normals[0][2] as f64,
         );
         assert!(normal.dot(expected.normalize()) > 0.9);
-        assert_eq!(p.positions.len() / 3, 12);
+        assert_eq!(p.positions.len(), 12);
         assert_eq!(p.indices.len(), 30);
     }
     #[test]

@@ -219,6 +219,14 @@ fn session() -> Session {
         root_pending: false,
         root_failed: false,
         client: transport::Loader::default(),
+        last_views: Vec::new(),
+        last_visible: Vec::new(),
+        last_credits: Vec::new(),
+        last_selection_complete: false,
+        last_resident_len: 0,
+        last_max_sse: 16.,
+        last_cache_bytes: 1024,
+        selection_dirty: true,
         stats: Statistics::default(),
         maximum_screen_error: 16.,
         cache_bytes: 1024,
@@ -243,11 +251,13 @@ fn prepared_tiles_progress_while_provider_slots_are_busy() {
         .unwrap();
     let mut s = session();
     s.client = transport::Loader::prepared(package);
+    let extra_provider = MAX_PROVIDER_TILE_JOBS + 1;
+    let local_tile = MAX_PROVIDER_TILE_JOBS + 2;
     s.nodes[0].url = None;
-    s.nodes[0].children = (1..=5).collect();
-    for index in 1..=5 {
+    s.nodes[0].children = (1..=local_tile).collect();
+    for index in 1..=local_tile {
         let mut child = node();
-        child.url = Some(if index == 5 {
+        child.url = Some(if index == local_tile {
             root.join("triangle.gltf").unwrap()
         } else {
             Url::parse(&format!(
@@ -257,21 +267,21 @@ fn prepared_tiles_progress_while_provider_slots_are_busy() {
         });
         s.nodes.push(child);
     }
-    // Model three outstanding provider requests, without any external traffic.
-    s.pending.extend([1, 2, 3]);
+    // Model a full provider budget of outstanding requests, without external traffic.
+    s.pending.extend(1..=MAX_PROVIDER_TILE_JOBS);
     s.update(&[view()], 0.).unwrap();
     assert!(
-        s.pending.contains(&5),
+        s.pending.contains(&local_tile),
         "local tile was starved by provider work"
     );
     assert!(
-        !s.pending.contains(&4),
+        !s.pending.contains(&extra_provider),
         "provider work consumed the reserved slot"
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let frame = s.update(&[view()], 0.01).unwrap();
-        if frame.visible.contains(&5) {
+        if frame.visible.contains(&(local_tile as u64)) {
             break;
         }
         assert!(
@@ -418,9 +428,10 @@ fn replacement_waits_for_every_visible_child() {
     s.resident.insert(1, (10, 0));
     let mut wanted = vec![];
     let mut visible = vec![];
+    let pv = [tree::PreparedView::new(&view())];
     assert!(s.select(
         0,
-        &[view()],
+        &pv,
         &mut wanted,
         &mut visible,
         &mut HashSet::new(),
@@ -431,7 +442,7 @@ fn replacement_waits_for_every_visible_child() {
     visible.clear();
     s.select(
         0,
-        &[view()],
+        &pv,
         &mut wanted,
         &mut visible,
         &mut HashSet::new(),
@@ -660,9 +671,10 @@ fn requests_prioritize_coarse_coverage_then_nearby_siblings() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/triangle.gltf"),
     )
     .unwrap();
+    let siblings = MAX_PENDING_TILE_JOBS + 1;
     s.nodes[0].url = Some(fixture.clone());
-    s.nodes[0].children = (1..=5).rev().collect();
-    for i in 1..=5 {
+    s.nodes[0].children = (1..=siblings).rev().collect();
+    for i in 1..=siblings {
         let mut child = node();
         child.depth = 1;
         child.center.z = -(i as f64);
@@ -670,15 +682,17 @@ fn requests_prioritize_coarse_coverage_then_nearby_siblings() {
         s.nodes.push(child);
     }
     // A nearer grandchild must not overtake coarse sibling coverage.
-    s.nodes[5].children = vec![6];
+    let detail_id = siblings + 1;
+    s.nodes[siblings].children = vec![detail_id];
     let mut detail = node();
     detail.depth = 2;
     detail.center.z = 5.;
     detail.url = Some(fixture);
     s.nodes.push(detail);
     s.update(&[view()], 0.).unwrap();
-    assert_eq!(s.pending, HashSet::from([0, 1, 2, 3]));
-    assert_eq!(s.stats.requests, 4);
+    let expected: HashSet<usize> = (0..MAX_PENDING_TILE_JOBS).collect();
+    assert_eq!(s.pending, expected);
+    assert_eq!(s.stats.requests, MAX_PENDING_TILE_JOBS as u64);
 }
 
 #[test]
@@ -690,7 +704,13 @@ fn request_distance_ignores_cameras_looking_away_from_the_tile() {
     away.position[2] = -103.;
     assert!(s.nodes[1].screen_error(&away).is_none());
     let mut wanted = vec![1, 0];
-    s.prioritize_requests(&mut wanted, &[view(), away]);
+    s.prioritize_requests(
+        &mut wanted,
+        &[
+            tree::PreparedView::new(&view()),
+            tree::PreparedView::new(&away),
+        ],
+    );
     assert_eq!(wanted, [0, 1]);
 }
 
@@ -708,7 +728,10 @@ fn multiple_cameras_union_and_additive_refinement() {
     let mut visible = vec![];
     s.select(
         0,
-        &[away, view()],
+        &[
+            tree::PreparedView::new(&away),
+            tree::PreparedView::new(&view()),
+        ],
         &mut wanted,
         &mut visible,
         &mut HashSet::new(),
@@ -814,7 +837,7 @@ fn covered_ancestors_are_not_downloaded_again() {
     let mut visible = vec![];
     s.select(
         0,
-        &[view()],
+        &[tree::PreparedView::new(&view())],
         &mut wanted,
         &mut visible,
         &mut HashSet::new(),

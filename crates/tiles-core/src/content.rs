@@ -21,11 +21,8 @@ pub(crate) fn external_tree(
     crate::tree::parse_tileset_at(bytes, url, tile, add, depth + 1).map(Some)
 }
 
-pub(crate) fn credits(bytes: &[u8]) -> Result<Vec<String>> {
-    let (gltf, _) = prepare(bytes, DMat4::IDENTITY)?;
-    Ok(gltf
-        .document
-        .as_json()
+fn extract_credits(doc: &gltf::Document) -> Vec<String> {
+    doc.as_json()
         .asset
         .copyright
         .as_deref()
@@ -34,7 +31,7 @@ pub(crate) fn credits(bytes: &[u8]) -> Result<Vec<String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .collect())
+        .collect()
 }
 
 fn word(b: &[u8], at: usize) -> Result<usize> {
@@ -105,13 +102,14 @@ fn prepare(bytes: &[u8], tile: DMat4) -> Result<(gltf::Gltf, DMat4)> {
     Ok((gltf, root))
 }
 
-pub(crate) fn decode_with(
+pub(crate) fn decode_with_credits(
     bytes: &[u8],
     tile: DMat4,
     url: &Url,
     load: &dyn Fn(&Url) -> Result<Vec<u8>>,
-) -> Result<Vec<Primitive>> {
+) -> Result<(Vec<Primitive>, Vec<String>)> {
     let (gltf, root) = prepare(bytes, tile)?;
+    let credits = extract_credits(&gltf.document);
     let mut buffers = Vec::new();
     let mut total = 0usize;
     for b in gltf.buffers() {
@@ -150,7 +148,17 @@ pub(crate) fn decode_with(
     if output.is_empty() {
         return Err(Error::Message("No supported triangle primitives"));
     }
-    Ok(output)
+    Ok((output, credits))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn decode_with(
+    bytes: &[u8],
+    tile: DMat4,
+    url: &Url,
+    load: &dyn Fn(&Url) -> Result<Vec<u8>>,
+) -> Result<Vec<Primitive>> {
+    decode_with_credits(bytes, tile, url, load).map(|(primitives, _)| primitives)
 }
 fn resource(uri: &str, base: &Url, load: &dyn Fn(&Url) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
     if uri.starts_with("data:") {
@@ -213,19 +221,18 @@ fn visit(
                     decode_draco(d, slice(view, buffers)?, uv_set)?
                 } else {
                     let reader = p.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
-                    let positions: Vec<f32> = reader
+                    let positions: Vec<[f32; 3]> = reader
                         .read_positions()
                         .ok_or(Error::Message("Missing positions"))?
-                        .flatten()
                         .collect();
-                    let count = positions.len() / 3;
-                    let normals = reader
+                    let count = positions.len();
+                    let normals: Vec<[f32; 3]> = reader
                         .read_normals()
-                        .map(|n| n.flatten().collect())
+                        .map(|n| n.collect())
                         .unwrap_or_default();
-                    let uvs = reader
+                    let uvs: Vec<[f32; 2]> = reader
                         .read_tex_coords(uv_set)
-                        .map(|v| v.into_f32().flatten().collect())
+                        .map(|v| v.into_f32().collect())
                         .unwrap_or_default();
                     let indices = reader
                         .read_indices()
@@ -233,46 +240,49 @@ fn visit(
                         .unwrap_or_else(|| (0..count as u32).collect());
                     (positions, normals, uvs, indices)
                 };
-            let count = positions.len() / 3;
+            let count = positions.len();
             if count == 0
                 || count > 1_000_000
                 || indices.len() % 3 != 0
                 || indices.iter().any(|i| *i as usize >= count)
-                || positions.iter().any(|v| !v.is_finite())
+                || positions.iter().flatten().any(|v| !v.is_finite())
             {
                 return Err(Error::Message("Invalid triangle geometry"));
             }
             if normals.is_empty() {
-                normals = vec![0.; positions.len()];
+                normals = vec![[0.; 3]; count];
                 for face in indices.as_chunks::<3>().0 {
-                    let pos =
-                        |i: u32| Vec3::from_slice(&positions[i as usize * 3..i as usize * 3 + 3]);
+                    let pos = |i: u32| Vec3::from_array(positions[i as usize]);
                     let n = (pos(face[1]) - pos(face[0])).cross(pos(face[2]) - pos(face[0]));
                     for i in face {
-                        let s = &mut normals[*i as usize * 3..*i as usize * 3 + 3];
-                        let sum = Vec3::from_slice(s) + n;
-                        s.copy_from_slice(&sum.to_array());
+                        let s = &mut normals[*i as usize];
+                        let sum = Vec3::from_array(*s) + n;
+                        *s = sum.to_array();
                     }
                 }
-                for n in normals.as_chunks_mut::<3>().0 {
-                    let value = Vec3::from_slice(n).normalize_or_zero();
-                    n.copy_from_slice(&value.to_array());
+                for n in &mut normals {
+                    *n = Vec3::from_array(*n).normalize_or_zero().to_array();
                 }
             }
             if uvs.is_empty() {
-                uvs = vec![0.; count * 2];
+                uvs = vec![[0.; 2]; count];
             }
-            if normals.len() != positions.len()
-                || uvs.len() != count * 2
-                || normals.iter().chain(&uvs).any(|v| !v.is_finite())
+            if normals.len() != count
+                || uvs.len() != count
+                || normals.iter().flatten().any(|v| !v.is_finite())
+                || uvs.iter().flatten().any(|v| !v.is_finite())
             {
                 return Err(Error::Message("Attribute size mismatch"));
             }
             let (pixels, width, height) = if let Some(texture) = pbr.base_color_texture() {
                 let image = texture.texture().source();
-                let encoded = match image.source() {
-                    gltf::image::Source::View { view, .. } => slice(view, buffers)?.to_vec(),
-                    gltf::image::Source::Uri { uri, .. } => resource(uri, url, load)?,
+                let owned: Vec<u8>;
+                let encoded: &[u8] = match image.source() {
+                    gltf::image::Source::View { view, .. } => slice(view, buffers)?,
+                    gltf::image::Source::Uri { uri, .. } => {
+                        owned = resource(uri, url, load)?;
+                        &owned
+                    }
                 };
                 let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded))
                     .with_guessed_format()
@@ -317,7 +327,9 @@ fn visit(
                 .iter()
                 .map(|p| {
                     p.pixels.len()
-                        + 4 * (p.positions.len() + p.normals.len() + p.uvs.len() + p.indices.len())
+                        + 12 * (p.positions.len() + p.normals.len())
+                        + 8 * p.uvs.len()
+                        + 4 * p.indices.len()
                 })
                 .sum();
             if allocated > 128 * 1024 * 1024 {
@@ -330,7 +342,7 @@ fn visit(
     }
     Ok(())
 }
-type Geometry = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>);
+type Geometry = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>);
 // gltf 1.4 does not know Draco. Keep its structural validation, allowing only
 // the absent bufferViews for accessors supplied by a compressed primitive.
 fn validate(doc: &gltf::Document) -> Result<()> {
@@ -403,12 +415,13 @@ fn decode_draco(d: &serde_json::Value, bytes: &[u8], uv_set: u32) -> Result<Geom
         .iter()
         .flat_map(|f| f.iter().map(|p| p.0))
         .collect();
-    Ok((
-        attribute("POSITION", 3)?,
-        attribute("NORMAL", 3)?,
-        attribute(&format!("TEXCOORD_{uv_set}"), 2)?,
-        indices,
-    ))
+    let positions: Vec<[f32; 3]> = attribute("POSITION", 3)?.as_chunks::<3>().0.to_vec();
+    let normals: Vec<[f32; 3]> = attribute("NORMAL", 3)?.as_chunks::<3>().0.to_vec();
+    let uvs: Vec<[f32; 2]> = attribute(&format!("TEXCOORD_{uv_set}"), 2)?
+        .as_chunks::<2>()
+        .0
+        .to_vec();
+    Ok((positions, normals, uvs, indices))
 }
 
 /// Discover resources before synchronous decode, so browser I/O stays async.

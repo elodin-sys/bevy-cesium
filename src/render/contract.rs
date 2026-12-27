@@ -34,7 +34,7 @@ pub trait Backend: Sized + 'static {
     fn set_render_ready(&mut self, _ids: impl IntoIterator<Item = u64>) {}
     fn update(&mut self, views: &[CesiumView], seconds: f32) -> Result<Frame, BackendError>;
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CesiumView {
     pub position: [f64; 3],
     pub direction: [f64; 3],
@@ -47,9 +47,9 @@ pub struct CesiumView {
 #[derive(Debug)]
 pub struct Primitive {
     pub transform: [f64; 16],
-    pub positions: Vec<f32>,
-    pub normals: Vec<f32>,
-    pub uvs: Vec<f32>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub base_color: [f32; 4],
     pub pixels: Vec<u8>,

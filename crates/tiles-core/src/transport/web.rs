@@ -327,8 +327,8 @@ impl Loader {
                         {
                             return Ok(Payload::Hierarchy(nodes));
                         }
-                        let credits = content::credits(&bytes)?;
-                        let primitives = decode_tile(&bytes, transform, &url, &loader).await?;
+                        let (primitives, credits) =
+                            decode_tile(&bytes, transform, &url, &loader).await?;
                         Ok(Payload::Mesh(
                             Tile {
                                 id: id as u64,
@@ -351,7 +351,7 @@ async fn decode_tile(
     transform: DMat4,
     url: &Url,
     loader: &Loader,
-) -> Result<Vec<crate::Primitive>> {
+) -> Result<(Vec<crate::Primitive>, Vec<String>)> {
     let mut resources = HashMap::new();
     let mut total = 0;
     for resource in content::external_resources(bytes, url)? {
@@ -365,7 +365,7 @@ async fn decode_tile(
     // Let input/render tasks run before CPU decoding. Decode itself is currently
     // synchronous; a worker is a subsequent optimization, not hidden threading.
     gloo_timers::future::TimeoutFuture::new(0).await;
-    content::decode_with(bytes, transform, url, &|resource| {
+    content::decode_with_credits(bytes, transform, url, &|resource| {
         resources
             .get(resource)
             .cloned()
